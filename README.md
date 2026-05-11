@@ -39,10 +39,10 @@ This paper introduces MCTrack, a new 3D multi-object tracking method that achiev
 
 - 2025-06-16. MCTrack is accepted to IROS 2025. 
 - **[🔥🔥🔥2024-10-08]**. The code has been released.🙌
-- 2024-09-24. MCTrack is released on [arXiv](https://arxiv.org/).
-- 2024-09-01. We rank **2nd** among all methods on **Waymo** Dataset for [MOT](https://waymo.com/open/challenges/2020/3d-tracking/).
-- 2024-08-30. We rank **1st** among all methods on **KITTI** Dataset for [MOT](http://www.cvlibs.net/datasets/kitti/eval_tracking.php).
-- 2024-08-27. We rank **1st** among all methods on **nuScenes** Dataset for [MOT](https://www.nuscenes.org/tracking?externalData=all&mapData=all&modalities=Any).
+- 2024-09-24. MCTrack is released on [arXiv](https://arxiv.org/).
+- 2024-09-01. We rank **2nd** among all methods on **Waymo** Dataset for [MOT](https://waymo.com/open/challenges/2020/3d-tracking/).
+- 2024-08-30. We rank **1st** among all methods on **KITTI** Dataset for [MOT](http://www.cvlibs.net/datasets/kitti/eval_tracking.php).
+- 2024-08-27. We rank **1st** among all methods on **nuScenes** Dataset for [MOT](https://www.nuscenes.org/tracking?externalData=all&mapData=all&modalities=Any).
   
 
 ## 2. Results
@@ -78,9 +78,164 @@ This paper introduces MCTrack, a new 3D multi-object tracking method that achiev
 | **MCTrack** | CTRL | test | 0.7504 | 0.2276 | 0.7344 | 0.2278 |
 | **MCTrack** | CTRL | val | 0.7384 | 0.2288 | 0.7155 | 0.2293 |
 
-## 3. Data preparation
+
+## 3. Quick Reproduction Guide (nuScenes val / CenterPoint)
+
+This section provides a complete step-by-step guide to reproduce the nuScenes validation set tracking results using CenterPoint detections.
+
+### 3.1 Environment Setup
+
+```bash
+# Create and activate conda environment
+conda create -n MCTrack python=3.8 -y
+conda activate MCTrack
+
+# Install dependencies
+pip install -r requirements.txt
+```
+
+**Required packages:** numpy, torch, pyquaternion, nuscenes-devkit, shapely, scipy, tqdm, Pillow, pyyaml.
+
+### 3.2 Data Preparation
+
+The following directory structure is required:
+
+```
+/root/autodl-tmp/data/
+├── nuscenes/
+│   └── datasets/                    # Raw nuScenes dataset
+│       ├── maps/
+│       ├── samples/
+│       ├── sweeps/
+│       ├── v1.0-trainval/           # Train/val metadata
+│       └── v1.0-test/               # Test metadata (optional)
+└── base_version/
+    └── nuscenes/                    # BaseVersion format detections
+        └── centerpoint/
+            └── val.json             # CenterPoint val detections in BaseVersion
+```
+
+#### Option A: Use pre-converted BaseVersion data
+
+Download the pre-converted BaseVersion data from [Google Drive](https://drive.google.com/drive/folders/15QDnPR9t3FO18fVzCyqUu4h-7COl9Utd?usp=sharing) or [Baidu Cloud](https://pan.baidu.com/s/1Fk6EPeIBxThFjBJuMMKQCw?pwd=6666), and place `val.json` under `/root/autodl-tmp/data/base_version/nuscenes/centerpoint/`.
+
+#### Option B: Convert from raw data and detections
+
+If you have the raw nuScenes dataset and CenterPoint detection results (`val.json` in nuScenes submission format), run the conversion:
+
+```bash
+python preprocess/convert_nuscenes.py \
+    --raw_data_path /root/autodl-tmp/data/nuscenes/datasets/ \
+    --dets_path /path/to/detections/ \
+    --detector centerpoint \
+    --save_path /root/autodl-tmp/data/base_version/nuscenes/ \
+    --split val
+```
+
+This produces `/root/autodl-tmp/data/base_version/nuscenes/centerpoint/val.json` in BaseVersion format.
+
+**BaseVersion JSON structure (per scene):**
+```
+scene-0001/
+├── frame_0/
+│   ├── cur_sample_token          # nuScenes sample token
+│   ├── timestamp                 # Frame timestamp
+│   ├── bboxes/                   # Detected bounding boxes
+│   │   └── bbox_i/
+│   │       ├── detection_score
+│   │       ├── category
+│   │       ├── global_xyz        # [x, y, z] in global frame
+│   │       ├── global_orientation # [w, x, y, z] quaternion
+│   │       ├── global_yaw        # Yaw angle (radians)
+│   │       ├── lwh               # [length, width, height]
+│   │       ├── global_velocity   # [vx, vy]
+│   │       ├── global_acceleration # [ax, ay]
+│   │       └── bbox_image/       # Image-plane projection
+│   └── transform_matrix/         # Coordinate transforms
+└── frame_1/
+    └── ...
+```
+
+### 3.3 Configuration
+
+Edit `config/nuscenes.yaml` to set the paths:
+
+```yaml
+DATASET: "nuscenes"
+SPLIT: "val"
+DETECTOR: "centerpoint"
+DATASET_ROOT: "/root/autodl-tmp/data/nuscenes/datasets/"
+DETECTIONS_ROOT: "/root/autodl-tmp/data/base_version/nuscenes/"
+SAVE_PATH: "/root/autodl-tmp/results/nuscenes/"
+TRACKING_MODE: "ONLINE"
+```
+
+Key configuration sections:
+- `MATCHING`: BEV matching uses `RO_GDIOU_3D` cost with Hungarian algorithm; RV matching is disabled (`IS_RV_MATCHING: False`).
+- `THRESHOLD`: Per-category input score thresholds, NMS thresholds, BEV cost thresholds, and trajectory management parameters (cache length, predict length, max unmatched length, etc.).
+- `KALMAN_FILTER_POSE/SIZE/YAW`: Per-category EKF configurations with CV motion model and tuned noise matrices.
+
+### 3.4 Run Tracking
+
+```bash
+# Single-process tracking + evaluation
+python main.py --dataset nuscenes -e -p 1
+
+# Multi-process for faster execution (8 workers)
+python main.py --dataset nuscenes -e -p 8
+
+# Debug mode (only 2 scenes)
+python main.py --dataset nuscenes -e -p 1 --debug
+```
+
+**What happens during execution:**
+1. Loads BaseVersion detection data from `{DETECTIONS_ROOT}/{DETECTOR}/{SPLIT}.json`
+2. Iterates over all scenes, processing each frame through `Base3DTracker`
+3. For each frame: input score filtering → NMS → BEV matching (RO_GDIOU_3D + Hungarian) → Kalman filter update → trajectory management
+4. Saves results to `{SAVE_PATH}/{DATASET}/{timestamp}/`:
+   - `results.json` — standard nuScenes tracking submission format
+   - `results_for_motion.json` — extended format with velocity variants for motion metric evaluation
+5. If `-e` is specified, runs nuScenes official tracking evaluation
+
+### 3.5 Expected Results
+
+With CenterPoint detections on nuScenes val:
+
+| Metric | Expected Value |
+|--------|---------------|
+| AMOTA  | 0.740          |
+| MOTA   | 0.640          |
+| TP     | 85900          |
+| FP     | 13083          |
+| IDS    | 275            |
+
+Results are saved in `/root/autodl-tmp/results/nuscenes/{timestamp}/`:
+```
+{timestamp}/
+├── results.json              # Tracking output (nuScenes format)
+├── results_for_motion.json   # Tracking output (with motion variants)
+└── eval_result/              # Evaluation metrics (if -e flag used)
+```
+
+### 3.6 Motion Metric Evaluation (Optional)
+
+For motion metric evaluation on nuScenes:
+
+```bash
+# Step 1: Convert tracking results to .pkl format
+python preprocess/motion_dataset/convert_nuscenes_result_to_pkl.py
+
+# Step 2: Run motion metric evaluation
+python evaluation/eval_motion.py
+```
+
+Configure paths in `config/nuscenes_motion_eval.yaml` before running.
+
+
+## 4. Data Preparation (Detailed)
+
 ### BaseVersion Data Generation
-- First, you need to download the original datasets from [Kitti](https://www.cvlibs.net/datasets/kitti/eval_tracking.php), [nuScenes](https://www.nuscenes.org/tracking/?externalData=all&mapData=all&modalities=Any), and [Waymo](https://waymo.com/open/download/), as well as their corresponding [detection results](), and organize them in the following directory structure. (Note: If you only want to test on the KITTI dataset, you only need to download the KITTI data.)
+- First, you need to download the original datasets from [Kitti](https://www.cvlibs.net/datasets/kitti/eval_tracking.php), [nuScenes](https://www.nuscenes.org/tracking/?externalData=all&mapData=all&modalities=Any), and [Waymo](https://waymo.com/open/download/), as well as their corresponding detection results, and organize them in the following directory structure. (Note: If you only want to test on the KITTI dataset, you only need to download the KITTI data.)
   - For KITTI
     ```
     data/
@@ -221,7 +376,7 @@ scene-0001/
 ```
 
 
-## 4. Installation
+## 5. Installation
 
 ### Basic environment configuration
 
@@ -252,7 +407,7 @@ $ pip install -r requirements.txt
   $ cd /content/waymo-od/src/ && bazel-bin/waymo_open_dataset/metrics/tools/compute_detection_metrics_main waymo_open_dataset/metrics/tools/fake_predictions.bin  waymo_open_dataset/metrics/tools/fake_ground_truths.bin
   ```
 
-## 5. Evaluation
+## 6. Evaluation
 
 ### Local evaluation 
 - Run directly:
@@ -309,28 +464,28 @@ $ pip install -r requirements.txt
 
 ### Motion metric evaluation
 
-- TODO:Currently, we are only conducting motion metric evaluations on the nuScenes dataset.
+- Currently, we are only conducting motion metric evaluations on the nuScenes dataset.
 
-- If you are interested in our motion metric evaluation, you first need to convert the tracking result files (```result_for_motion.json```) into a format suitable for motion metric evaluation by running:
+- If you are interested in our motion metric evaluation, you first need to convert the tracking result files (`result_for_motion.json`) into a format suitable for motion metric evaluation by running:
 
   ```
   $ python preprocess/motion_dataset/convert_nuscenes_result_to_pkl.py
   ```
 
-- ```result_path``` represents the path where the tracking program saves the results(```result_for_motion.json```), ```nusc_path``` refers to the original path of the nuScenes dataset, and ```gt_pkl_path```, ```det_pkl_path```, ```kalman_cv_pkl_path```, ```diff_pkl_path``` and ```curve_pkl_path``` represent the data files used for motion metric evaluation.
+- `result_path` represents the path where the tracking program saves the results (`result_for_motion.json`), `nusc_path` refers to the original path of the nuScenes dataset, and `gt_pkl_path`, `det_pkl_path`, `kalman_cv_pkl_path`, `diff_pkl_path` and `curve_pkl_path` represent the data files used for motion metric evaluation.
 
 - Next, run:
   ```
   $ python evaluation/eval_motion.py
   ```
-- You will then obtain the results of the motion metric evaluation. The ```config/nuscenes_motion_eval.yaml``` file contains the parameters for motion metric evaluation.
+- You will then obtain the results of the motion metric evaluation. The `config/nuscenes_motion_eval.yaml` file contains the parameters for motion metric evaluation.
 
 🌟 Don't forget to drop us a star on GitHub and follow the repo to stay up to date!
 
 [![Star History Chart](https://api.star-history.com/svg?repos=megvii-research/MCTrack&type=Date)](https://star-history.com/#megvii-research/MCTrack&Date)
 
 
-## 6. Acknowledgement
+## 7. Acknowledgement
 
 - In the detection part, many thanks to the following open-source projects:
   
@@ -349,7 +504,7 @@ $ pip install -r requirements.txt
   - [ImmortalTracker](https://github.com/esdolo/ImmortalTracker)
     
 
-## 7. Citation
+## 8. Citation
 If you find this work useful, please consider to cite our paper:
 ```
 @article{wang2024mctrack,
