@@ -9,6 +9,7 @@ import argparse
 import os
 import time
 import multiprocessing
+import numpy as np
 from tqdm import tqdm
 from datetime import datetime
 from functools import partial
@@ -22,6 +23,12 @@ from evaluation.static_evaluation.waymo.eval import eval_waymo
 from utils.kitti_utils import save_results_kitti
 from utils.nusc_utils import save_results_nuscenes, save_results_nuscenes_for_motion
 from utils.waymo_utils.convert_result import save_results_waymo
+from tracker.trajectory import (
+    enable_noise_recording,
+    disable_noise_recording,
+    get_and_clear_noise,
+    CATEGORY_NAMES,
+)
 
 
 def run(scene_id, scenes_data, cfg, args, tracking_results):
@@ -85,6 +92,114 @@ def run(scene_id, scenes_data, cfg, args, tracking_results):
                     del all_trajs[frame_id]["trajs"][track_id]
 
     tracking_results[scene_id] = all_trajs
+    tracking_results["_noise_" + scene_id] = get_and_clear_noise()
+
+
+def _analyze_noise(all_noise_records, save_path):
+    """Aggregate noise records across all scenes and write a log file."""
+    if not all_noise_records:
+        print("[Noise] No noise records collected.")
+        return
+
+    # Concatenate into arrays per category
+    n_cats = len(CATEGORY_NAMES)
+    cat_data = {i: {"pos": [], "yaw": [], "size": [], "vel": []} for i in range(n_cats)}
+    for records in all_noise_records:
+        for r in records:
+            cat, dx, dy, dyaw, dl, dw, dvx, dvy = r
+            cat_data[cat]["pos"].append([dx, dy])
+            cat_data[cat]["yaw"].append(dyaw)
+            cat_data[cat]["size"].append([dl, dw])
+            cat_data[cat]["vel"].append([dvx, dvy])
+
+    log_path = os.path.join(save_path, "noise_analysis.log")
+    lines = []
+    sep = "=" * 72
+
+    lines.append(sep)
+    lines.append("MCTrack Kalman Filter Noise Analysis Report")
+    lines.append(sep)
+    lines.append(f"Total records: {sum(len(cat_data[i]['pos']) for i in range(n_cats))}")
+    lines.append("")
+
+    lines.append(f"{'Category':<14} {'Samples':>8} {'Pos std x':>10} {'Pos std y':>10} {'Yaw std':>10} {'Size std l':>10} {'Size std w':>10} {'Vel std x':>10} {'Vel std y':>10}")
+    lines.append("-" * 94)
+
+    for i in range(n_cats):
+        name = CATEGORY_NAMES[i]
+        n = len(cat_data[i]["pos"])
+        if n < 2:
+            lines.append(f"{name:<14} {n:>8}  {'--':>10} {'--':>10} {'--':>10} {'--':>10} {'--':>10} {'--':>10} {'--':>10}")
+            continue
+        pos_a = np.array(cat_data[i]["pos"])
+        yaw_a = np.array(cat_data[i]["yaw"])
+        size_a = np.array(cat_data[i]["size"])
+        vel_a = np.array(cat_data[i]["vel"])
+        lines.append(
+            f"{name:<14} {n:>8} "
+            f"{np.std(pos_a[:,0]):10.4f} {np.std(pos_a[:,1]):10.4f} "
+            f"{np.std(yaw_a):10.6f} "
+            f"{np.std(size_a[:,0]):10.4f} {np.std(size_a[:,1]):10.4f} "
+            f"{np.std(vel_a[:,0]):10.4f} {np.std(vel_a[:,1]):10.4f}"
+        )
+
+    lines.append("")
+    lines.append(sep)
+    lines.append("Per-category detailed statistics")
+    lines.append(sep)
+
+    for i in range(n_cats):
+        name = CATEGORY_NAMES[i]
+        n = len(cat_data[i]["pos"])
+        if n < 2:
+            continue
+        pos_a = np.array(cat_data[i]["pos"])
+        yaw_a = np.array(cat_data[i]["yaw"])
+        size_a = np.array(cat_data[i]["size"])
+        vel_a = np.array(cat_data[i]["vel"])
+        pos_mean = np.mean(pos_a, axis=0)
+        pos_std = np.std(pos_a, axis=0)
+        yaw_mean, yaw_std = np.mean(yaw_a), np.std(yaw_a)
+        size_mean = np.mean(size_a, axis=0)
+        size_std = np.std(size_a, axis=0)
+        vel_mean = np.mean(vel_a, axis=0)
+        vel_std = np.std(vel_a, axis=0)
+
+        lines.append(f"\n--- {name} (n={n}) ---")
+        lines.append(f"  Position noise [dx, dy]:")
+        lines.append(f"    mean = [{pos_mean[0]:.4f}, {pos_mean[1]:.4f}] m")
+        lines.append(f"    std  = [{pos_std[0]:.4f}, {pos_std[1]:.4f}] m")
+        lines.append(f"    Suggested R_pos diag = [{pos_std[0]**2:.4f}, {pos_std[1]**2:.4f}]")
+        lines.append(f"  Yaw noise:")
+        lines.append(f"    mean = {yaw_mean:.6f} rad")
+        lines.append(f"    std  = {yaw_std:.6f} rad")
+        lines.append(f"    Suggested R_yaw = {yaw_std**2:.6f}")
+        lines.append(f"  Size noise [dl, dw]:")
+        lines.append(f"    mean = [{size_mean[0]:.4f}, {size_mean[1]:.4f}] m")
+        lines.append(f"    std  = [{size_std[0]:.4f}, {size_std[1]:.4f}] m")
+        lines.append(f"    Suggested R_size diag = [{size_std[0]**2:.4f}, {size_std[1]**2:.4f}]")
+        lines.append(f"  Velocity noise [dvx, dvy]:")
+        lines.append(f"    mean = [{vel_mean[0]:.4f}, {vel_mean[1]:.4f}] m/s")
+        lines.append(f"    std  = [{vel_std[0]:.4f}, {vel_std[1]:.4f}] m/s")
+        lines.append(f"    Suggested R_vel diag = [{vel_std[0]**2:.4f}, {vel_std[1]**2:.4f}]")
+
+    lines.append("")
+    lines.append(sep)
+    lines.append("How to use these results")
+    lines.append(sep)
+    lines.append("The 'Suggested R' values are the measurement noise variances.")
+    lines.append("Update config/nuscenes.yaml KALMAN_FILTER_POSE/SIZE/YAW sections:")
+    lines.append("  - R matrix diagonals: use the corresponding Suggested R_* values")
+    lines.append("  - Larger R = trust measurements less (smoother tracking)")
+    lines.append("  - Smaller R = trust measurements more (more responsive)")
+
+    with open(log_path, "w") as f:
+        f.write("\n".join(lines))
+    print(f"[Noise] Analysis saved to {log_path}")
+
+    # Also print to stdout
+    for line in lines:
+        print(line)
 
 
 if __name__ == "__main__":
@@ -142,6 +257,8 @@ if __name__ == "__main__":
     else:
         scene_lists = [scene_id for scene_id in data.keys()]
 
+    enable_noise_recording()
+
     manager = multiprocessing.Manager()
     tracking_results = manager.dict()
     if args.process > 1:
@@ -156,6 +273,9 @@ if __name__ == "__main__":
         for scene_id in tqdm(scene_lists, desc="Running scenes"):
             run(scene_id, data, cfg, args, tracking_results)
     tracking_results = dict(tracking_results)
+
+    all_noise = [v for k, v in tracking_results.items() if k.startswith("_noise_")]
+    _analyze_noise(all_noise, save_path)
 
     if args.dataset == "kitti":
         save_results_kitti(tracking_results, cfg)
